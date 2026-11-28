@@ -218,6 +218,54 @@ Copy files from an XFS filesystem:
 ./build/bin/xfs-rcopy /path/to/xfs.img /source/path /destination/path
 ```
 
+### Ownership of a Volume Owned by root or Another User
+
+Volumes taken from a NAS or a Linux box usually have on-disk owners that no
+macOS user matches, so Finder and Terminal refuse to write even through a
+read-write mount. Two groups of environment variables solve this:
+
+| Variable | Effect |
+| --- | --- |
+| `XFS_REPORT_UID` / `XFS_REPORT_GID` | Ownership reported by `stat()`, i.e. what Finder/Terminal see and use for their own permission checks. |
+| `XFS_FAKE_UID` / `XFS_FAKE_GID` | Credential actually used when creating inodes, so new files are recorded with the uid/gid you want on disk. |
+
+```bash
+# Report the volume as owned by the logged-in user (uid 501 / staff 20)
+sudo XFS_REPORT_UID=501 XFS_REPORT_GID=20 \
+  ./build/bin/fuse-xfs -rw /dev/disk4s2 -- -o allow_other /Volumes/XFS
+```
+
+Both default to the running process's own uid/gid, so nothing changes unless you
+set them. Set them on the daemon process (the `fuse-xfs` invocation), not on the
+shell that runs `ls`.
+
+### Auto-Mounting a Disk When You Plug It In
+
+`/dev/diskN` changes every time a USB or Thunderbolt disk is replugged, so pin the
+partition by its GPT UUID instead:
+
+```bash
+# 1. find the PartUUID of the XFS partition
+diskutil list                       # note the disk/slice, e.g. /dev/disk4s2
+diskutil info -plist /dev/disk4s2 | grep -A1 -i partuuid
+
+# 2. verify a read-only mount works first
+sudo XFS_PART_UUID=<your-uuid> XFS_MODE=ro ./scripts/mount-xfs-nas.sh
+ls /Volumes/XFS   # inspect, then unmount
+sudo diskutil unmount force /Volumes/XFS
+
+# 3. once reads are verified, enable writes and install the launchd job
+sudo XFS_PART_UUID=<your-uuid> XFS_MODE=rw ./scripts/install-autostart.sh
+```
+
+| Script | Purpose |
+| --- | --- |
+| [`scripts/mount-xfs-nas.sh`](scripts/mount-xfs-nas.sh) | Find the partition by UUID, probe it, mount read-only or read-write. All settings are environment variables. |
+| [`scripts/supervise.sh`](scripts/supervise.sh) | Foreground loop that re-runs the mount script; launchd keeps it alive. |
+| [`scripts/com.local.xfsnas.plist.example`](scripts/com.local.xfsnas.plist.example) | LaunchDaemon template (installed by `install-autostart.sh`). |
+| [`scripts/install-autostart.sh`](scripts/install-autostart.sh) | Writes a config file plus the LaunchDaemon and starts the job. |
+| [`scripts/make-test-image.sh`](scripts/make-test-image.sh) | Build a small V4 XFS image for testing without touching real data. |
+
 ## Supported XFS Features
 
 ### Fully Supported
@@ -398,6 +446,14 @@ mkfs.xfs test_v5.img
 
 # Create a V5 filesystem with specific features
 mkfs.xfs -m crc=1,finobt=1 test_v5_finobt.img
+```
+
+On macOS the bundled `mkfs.xfs` (xfsprogs 3.1.4, pre-CRC) always produces a V4
+filesystem, but an image file has to be passed with `-d file,name=...,size=...`:
+
+```bash
+./scripts/make-test-image.sh tmp/test-v4.img 64   # 64 MiB image
+tmp=mnt; mkdir -p $tmp && sudo ./build/bin/fuse-xfs -rw tmp/test-v4.img -- -o fsname=testv4 $tmp
 ```
 
 ## Version History

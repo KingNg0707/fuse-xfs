@@ -53,3 +53,6 @@ src/xfsprogs/io/xfs_io
 # macOS
 .DS_Store
 ._*
+
+# Local scratch: one-off diagnostic scripts, logs and test images
+tmp/
