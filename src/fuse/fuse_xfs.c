@@ -8,10 +8,13 @@
 
 #include <fuse.h>
 #include <string.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <fuse_xfs.h>
 #include <xfsutil.h>
+void xfs_dbg(const char *fmt, ...);
+void xfs_dump_inode(xfs_mount_t *mp, xfs_inode_t *inode);
 
 #ifdef DEBUG
 #define log_debug printf
@@ -101,26 +104,36 @@ struct filler_info_struct {
     fuse_fill_dir_t filler;
 };
 
-int fuse_xfs_filldir(void *filler_info, const char *name, int namelen, off_t offset, uint64_t inumber, unsigned flags) {
-    int r;
-    char dir_entry[256];
-    xfs_inode_t *inode=NULL;    
-    struct stat stbuf;
-    struct stat *stats = NULL;
-    struct filler_info_struct *filler_data = (struct filler_info_struct *) filler_info;
-    
-    memcpy(dir_entry, name, namelen);
-    dir_entry[namelen] = '\0';
-    if (libxfs_iget(current_xfs_mount(), NULL, inumber, 0, &inode, 0)) {
-        return 0;
+/* Collect every entry of a directory once into memory. xfs_readdir()'s own
+ * offset/cookie semantics are buggy in this fork (shortform dirs re-emit the
+ * entry whose cookie equals the resume offset -> infinite readdir loop), so we
+ * never pass them through to FUSE: we build the full list, then serve entries
+ * with plain sequential index cookies. */
+struct collect_info {
+    char   **names;
+    uint64_t *inos;
+    size_t n, cap;
+};
+
+static int fuse_xfs_collect_cb(void *arg, const char *name, int namelen,
+                               off_t offset, uint64_t inumber, unsigned flags) {
+    struct collect_info *ci = (struct collect_info *) arg;
+    (void) offset; (void) flags;
+    if (namelen <= 0 || namelen > 1024) return 0;
+    if (namelen == 1 && name[0] == '.') return 0;
+    if (namelen == 2 && name[0] == '.' && name[1] == '.') return 0;
+    if (ci->n == ci->cap) {
+        size_t nc = ci->cap ? ci->cap * 2 : 64;
+        char   **nn = (char **) realloc(ci->names, nc * sizeof(char *));
+        uint64_t *ni = (uint64_t *) realloc(ci->inos, nc * sizeof(uint64_t));
+        if (!nn || !ni) return 1; /* abort collection on OOM */
+        ci->names = nn; ci->inos = ni; ci->cap = nc;
     }
-    if (!xfs_stat(inode, &stbuf)) {
-        stats = &stbuf;
-    }
-    log_debug("Direntry %s\n", dir_entry);
-    r = filler_data->filler(filler_data->buf, dir_entry, stats, 0);
-    libxfs_iput(inode, 0);
-    return r;
+    ci->names[ci->n] = strndup(name, namelen);
+    ci->inos[ci->n]  = inumber;
+    if (!ci->names[ci->n]) return 1;
+    ci->n++;
+    return 0; /* 0 = keep going */
 }
 
 static int
@@ -128,17 +141,50 @@ fuse_xfs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
                  off_t offset, struct fuse_file_info *fi) {
     log_debug("readdir %s\n", path);
     int r;
-    struct filler_info_struct filler_info;
-    xfs_inode_t *inode=NULL;
-    
+    xfs_inode_t *inode = NULL;
+    struct collect_info ci;
+    off_t zero_off = 0;
+
     r = find_path(current_xfs_mount(), path, &inode);
     if (r) {
         return -ENOENT;
     }
-    
-    filler_info.buf = buf;
-    filler_info.filler = filler;
-    xfs_readdir(inode, (void *)&filler_info, 1024000, &offset, fuse_xfs_filldir);
+
+    memset(&ci, 0, sizeof(ci));
+    r = xfs_readdir(inode, (void *) &ci, 1024000, &zero_off, fuse_xfs_collect_cb);
+    xfs_dbg("[fuse_readdir] path=%s offset_in=%lld entries=%zu collect_rval=%d\n",
+            path, (long long) offset, ci.n, r);
+
+    /* Item stream: [0]="." [1]=".." [2+i]=entry i. Incoming FUSE offset is the
+     * cookie of the next item to emit (cookies are index+1). */
+    size_t start = (size_t) (offset > 0 ? (off_t) offset : 0);
+    for (size_t i = start; i < ci.n + 2; i++) {
+        const char *nm;
+        struct stat stbuf;
+        struct stat *stats = NULL;
+        if (i == 0) {
+            nm = ".";
+            memset(&stbuf, 0, sizeof(stbuf));
+            stbuf.st_ino = inode->i_ino;
+            stbuf.st_mode = S_IFDIR | 0755;
+            stats = &stbuf;
+        } else if (i == 1) {
+            nm = "..";
+        } else {
+            size_t e = i - 2;
+            nm = ci.names[e];
+            xfs_inode_t *ino = NULL;
+            if (!libxfs_iget(current_xfs_mount(), NULL, ci.inos[e], 0, &ino, 0)) {
+                if (!xfs_stat(ino, &stbuf)) stats = &stbuf;
+                libxfs_iput(ino, 0);
+            }
+        }
+        int fr = filler(buf, nm, stats, (off_t) (i + 1));
+        if (fr != 0) break; /* buffer full: resume from this cookie next call */
+    }
+
+    for (size_t e = 0; e < ci.n; e++) free(ci.names[e]);
+    free(ci.names); free(ci.inos);
     libxfs_iput(inode, 0);
     return 0;
 }
@@ -202,12 +248,14 @@ fuse_xfs_mkdir(const char *path, mode_t mode) {
     
     /* Look up parent directory */
     error = xfs_lookup_parent(mp, path, &dp, name, sizeof(name));
+    xfs_dbg("[mkdir] lookup path=%s err=%d\n", path, error);
     if (error) {
         return error;
     }
     
     /* Create the directory */
     error = xfs_create_dir(mp, dp, name, mode, &ip);
+    xfs_dbg("[mkdir] create name=%s mode=%o err=%d\n", name, mode, error);
     
     libxfs_iput(dp, 0);
     

@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <stdarg.h>
 
+extern void xfs_dbg(const char *fmt, ...);
+
 /*
  * Change the requested timestamp in the given inode.
  *
@@ -219,6 +221,7 @@ libxfs_ialloc(
 	ASSERT(ip->i_d.di_nlink == nlink);
 	ip->i_d.di_uid = cr->cr_uid;
 	ip->i_d.di_gid = cr->cr_gid;
+	xfs_dbg("[ialloc] ino=%llu cr_uid=%u cr_gid=%u -> uid=%u gid=%u\n", (unsigned long long)ip->i_ino, (unsigned)cr->cr_uid, (unsigned)cr->cr_gid, (unsigned)ip->i_d.di_uid, (unsigned)ip->i_d.di_gid);
 	xfs_set_projid(&ip->i_d, pip ? 0 : fsx->fsx_projid);
 	memset(&(ip->i_d.di_pad[0]), 0, sizeof(ip->i_d.di_pad));
 
@@ -419,6 +422,7 @@ libxfs_iflush_int(xfs_inode_t *ip, xfs_buf_t *bp)
 	 * because if the inode is dirty at all the core must
 	 * be.
 	 */
+	xfs_dbg("[to_disk] ino=%llu uid=%u gid=%u mode=0%o gen=%u\n", (unsigned long long)ip->i_ino, (unsigned)ip->i_d.di_uid, (unsigned)ip->i_d.di_gid, (unsigned)ip->i_d.di_mode, (unsigned)ip->i_d.di_gen);
 	xfs_dinode_to_disk(&dip->di_core, &ip->i_d);
 
 	/*

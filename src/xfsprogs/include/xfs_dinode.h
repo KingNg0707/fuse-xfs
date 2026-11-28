@@ -254,9 +254,26 @@ typedef enum xfs_dinode_fmt
 		XFS_DFORK_DSIZE(dip, mp) : \
 		XFS_DFORK_ASIZE(dip, mp))
 
-#define XFS_DFORK_DPTR(dip)		    ((dip)->di_u.di_c)
+/*
+ * The data/attribute fork contents (the di_u union area) start at a different
+ * byte offset on disk for V1/V2 inodes than the V3/V5 layout this header's
+ * struct describes:
+ *   V1/V2: 96-byte core + di_next_unlinked                => 100
+ *   V3 (V5 fs): expanded core + di_next_unlinked + di_crc => sizeof(core)+8
+ * Reading the union at the struct offset on a V4 filesystem returns stale bytes
+ * from the tail of the inode instead of the real shortform dir / extent list.
+ */
+#define XFS_DINODE_UNION_OFF(v) \
+	((v) == XFS_DINODE_VERSION_3 ? \
+		((int)sizeof(xfs_dinode_core_t) + 2 * (int)sizeof(__be32)) : \
+		(XFS_DINODE_SIZE_V2 + (int)sizeof(__be32)))
+
+#define XFS_DFORK_BASE(dip) \
+	((char *)(dip) + XFS_DINODE_UNION_OFF((dip)->di_core.di_version))
+
+#define XFS_DFORK_DPTR(dip)	XFS_DFORK_BASE(dip)
 #define XFS_DFORK_APTR(dip)	\
-	((dip)->di_u.di_c + XFS_DFORK_BOFF(dip))
+	(XFS_DFORK_BASE(dip) + XFS_DFORK_BOFF(dip))
 #define XFS_DFORK_PTR(dip,w)	\
 	((w) == XFS_DATA_FORK ? XFS_DFORK_DPTR(dip) : XFS_DFORK_APTR(dip))
 #define XFS_DFORK_FORMAT(dip,w) \

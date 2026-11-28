@@ -321,9 +321,10 @@ xfs_mount_common(xfs_mount_t *mp, xfs_sb_t *sbp)
 		/*
 		 * V4 or earlier filesystem with V1/V2 inodes.
 		 */
+		/* V1/V2 core is only XFS_DINODE_SIZE_V2 bytes wide; the union area
+		 * (and therefore the usable literal area) starts right after it. */
 		mp->m_litino = sbp->sb_inodesize -
-			((uint)sizeof(xfs_dinode_core_t) +
-			 (uint)sizeof(xfs_agino_t));
+			(XFS_DINODE_SIZE_V2 + (uint)sizeof(xfs_agino_t));
 	}
 
 	mp->m_blockmask = sbp->sb_blocksize - 1;

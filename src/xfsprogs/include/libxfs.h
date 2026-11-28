@@ -412,6 +412,10 @@ typedef struct xfs_inode {
 #define LIBXFS_ATTR_CREATE	0x0010	/* create, but fail if attr exists */
 #define LIBXFS_ATTR_REPLACE	0x0020	/* set, but fail if attr not exists */
 
+// macOS <sys/ucred.h> defines 'cr_gid' as a macro (cr_groups[0]) which would
+// mangle this struct into a 4-byte type with a zero-length array. Undefine it
+// here so the libxfs credential struct keeps its real 8-byte layout.
+#undef cr_gid
 typedef struct cred {
 	uid_t	cr_uid;
 	gid_t	cr_gid;

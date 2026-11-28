@@ -7,6 +7,35 @@
 #include <stdlib.h>
 #include <errno.h>
 #include <stddef.h>
+#include <stdarg.h>
+
+/* macFUSE/libfuse closes std fds when daemonized, so trace to our own file. */
+void xfs_dbg(const char *fmt, ...) {
+    static FILE *f = NULL;
+    va_list ap;
+    static long bytes = 0;
+    if (!f) { f = fopen("/tmp/xfs_trace.log", "a"); if (!f) return; }
+    if (bytes > 20000000) return;   /* stop after ~20 MB */
+    fprintf(f, "[pid %d] ", (int)getpid());
+    va_start(ap, fmt);
+    int n = vfprintf(f, fmt, ap);
+    va_end(ap);
+    if (n > 0) bytes += n;
+    fflush(f);
+}
+
+/* Local-testing override: run the (non-root) daemon's XFS credentials as uid/gid 0
+   so we can exercise write paths on a root-owned test image. Off by default. */
+static uid_t xfs_cred_uid(void) {
+    const char *e = getenv("XFS_FAKE_UID");
+    return e ? (uid_t)atoi(e) : getuid();
+}
+
+static gid_t xfs_cred_gid(void) {
+    const char *e = getenv("XFS_FAKE_GID");
+    return e ? (gid_t)atoi(e) : getgid();
+}
+
 
 #define do_log printf
 
@@ -411,6 +440,25 @@ xfs_dir2_leaf_getdents(
                 xfs_dir2_db_off_to_byte(mp,
                                         xfs_dir2_byte_to_db(mp, curoff),
                                         (char *)ptr - (char *)data);
+				/*
+				 * Resume semantics: the cookie we handed out was the
+				 * start of the last entry delivered, so when we land
+				 * exactly on that entry skip past it and continue with
+				 * the following one. Without this the kernel keeps
+				 * asking for the same offset forever (ls: EINVAL).
+				 */
+				if ((char *)ptr - (char *)data == byteoff) {
+					dup = (xfs_dir2_data_unused_t *)ptr;
+					if (be16_to_cpu(dup->freetag) == XFS_DIR2_DATA_FREE_TAG)
+						length = be16_to_cpu(dup->length);
+					else
+						length = xfs_dir_entry_size(mp,
+							((xfs_dir2_data_entry_t *)ptr)->namelen);
+					ptr += length;
+					curoff = xfs_dir2_db_off_to_byte(mp,
+						xfs_dir2_byte_to_db(mp, curoff),
+						(char *)ptr - (char *)data);
+				}
 				if (ptr >= (char *)data + mp->m_dirblksize) {
 					continue;
 				}
@@ -662,7 +710,7 @@ xfs_dir2_block_getdents(
 		/*
 		 * The entry is before the desired starting point, skip it.
 		 */
-		if ((char *)dep - (char *)block < wantoff)
+		if ((char *)dep - (char *)block <= wantoff && wantoff != 0)
 			continue;
 		      
 		cook = xfs_dir2_db_off_to_dataptr(mp, mp->m_dirdatablk,
@@ -721,7 +769,11 @@ xfs_readdir(
 	ASSERT((dp->i_d.di_mode & S_IFMT) == S_IFDIR);
     //TODO: do we need this?
 	XFS_STATS_INC(xs_dir_getdents);
-    
+    xfs_off_t dbg_offset_in = *offset;
+    xfs_dbg("[xfs_readdir] ENTER ino=%llu di_format=%d di_size=%lld di_nextents=%d sb_versionnum=0x%x dirblksize=%d dirdatablk=%d offset=%lld\n",
+            (unsigned long long)dp->i_ino, dp->i_d.di_format, (long long)dp->i_d.di_size,
+            dp->i_d.di_nextents, dp->i_mount->m_sb.sb_versionnum, dp->i_mount->m_dirblksize,
+            dp->i_mount->m_dirdatablk, (long long)*offset);
 	if (dp->i_d.di_format == XFS_DINODE_FMT_LOCAL)
 		rval = xfs_dir2_sf_getdents(dp, dirent, offset, filldir);
 	else if ((rval = xfs_dir2_isblock(NULL, dp, &v)))
@@ -731,6 +783,9 @@ xfs_readdir(
 	else
 		rval = xfs_dir2_leaf_getdents(dp, dirent, bufsize, offset,
                                       filldir);
+	xfs_dbg("[xfs_readdir] EXIT ino=%llu di_format=%d offset_in=%lld offset_out=%lld rval=%d\n",
+	        (unsigned long long)dp->i_ino, dp->i_d.di_format, (long long)dbg_offset_in,
+	        (long long)*offset, rval);
 	return rval;
 }
 /**********************************************************************/
@@ -997,13 +1052,84 @@ int find_path(xfs_mount_t *mp, const char *path, xfs_inode_t **result) {
     return 0;
 }
 
+void xfs_dump_inode(xfs_mount_t *mp, xfs_inode_t *inode) {
+    unsigned char *p = (unsigned char *)&inode->i_d;
+    int i, n;
+    if (!mp || !inode) return;
+    xfs_dbg("[dump] SB versionnum=0x%x blocksize=%u sectsize=%u inodesize=%u inopblock=%u agcount=%u agblocks=%u\n",
+            (unsigned)mp->m_sb.sb_versionnum, (unsigned)mp->m_sb.sb_blocksize,
+            (unsigned)mp->m_sb.sb_sectsize, (unsigned)mp->m_sb.sb_inodesize,
+            (unsigned)mp->m_sb.sb_inopblock, (unsigned)mp->m_sb.sb_agcount,
+            (unsigned)mp->m_sb.sb_agblocks);
+    xfs_dbg("[dump] SB rootino=%llu rbmino=%llu rsumino=%llu logstart=%llu dblocks=%llu\n",
+            (unsigned long long)mp->m_sb.sb_rootino, (unsigned long long)mp->m_sb.sb_rbmino,
+            (unsigned long long)mp->m_sb.sb_rsumino, (unsigned long long)mp->m_sb.sb_logstart,
+            (unsigned long long)mp->m_sb.sb_dblocks);
+    xfs_dbg("[dump] HZ CORE ino=%llu magic=0x%x mode=0%o version=%u format=%u uid=%u gid=%u nlink=%u\n",
+            (unsigned long long)inode->i_ino, (unsigned)inode->i_d.di_magic,
+            (unsigned)inode->i_d.di_mode, (unsigned)inode->i_d.di_version,
+            (unsigned)inode->i_d.di_format, (unsigned)inode->i_d.di_uid,
+            (unsigned)inode->i_d.di_gid, (unsigned)inode->i_d.di_nlink);
+    xfs_dbg("[dump] HZ CORE size=%llu nblocks=%llu nextents=%u anextents=%u aformat=%d forkoff=%u gen=%u hascrc=%d dirdatablk=%lld\n",
+            (unsigned long long)inode->i_d.di_size,
+            (unsigned long long)inode->i_d.di_nblocks,
+            (unsigned)inode->i_d.di_nextents,
+            (unsigned)inode->i_d.di_anextents,
+            (int)inode->i_d.di_aformat, (unsigned)inode->i_d.di_forkoff,
+            (unsigned)inode->i_d.di_gen, xfs_sb_version_hascrc(&mp->m_sb),
+            (long long)mp->m_dirdatablk);
+    xfs_dbg("[dump] FORK if_flags=0x%x if_bytes=%d di_size=%u\n",
+            (unsigned)inode->i_df.if_flags, (int)inode->i_df.if_bytes,
+            (unsigned)be64_to_cpu(inode->i_d.di_size));
+    for (n = 0; n < 128; n += 32) {
+        char line[128];
+        int off = 0;
+        for (i = 0; i < 32; i++)
+            off += sprintf(line + off, " %02x", p[n + i]);
+        xfs_dbg("[dump] INODE+%03d:%s\n", n, line);
+    }
+    xfs_dbg("[dump] DUMPPT if_data=%p rel_to_i_d=%ld if_bytes=%d\n", (void *)inode->i_df.if_u1.if_data,
+            (long)((char *)inode->i_df.if_u1.if_data - (char *)&inode->i_d), (int)inode->i_df.if_bytes);
+    if (inode->i_df.if_u1.if_data) {
+        unsigned char *q = (unsigned char *)inode->i_df.if_u1.if_data;
+        unsigned char *r = (unsigned char *)inode->i_df.if_u1.if_data;
+        int jm, jj;
+        for (jm = -64; jm < 0; jm += 32) {
+            char pl[128]; int po = 0;
+            for (jj = 0; jj < 32; jj++) po += sprintf(pl + po, " %02x", r[jm + jj]);
+            xfs_dbg("[dump] PRE%+d:%s\n", jm, pl);
+        }
+        int lim = inode->i_df.if_bytes;
+        if (lim > 256) lim = 256;
+        for (n = 0; n < lim; n += 32) {
+            char line[128];
+            int off = 0, k;
+            for (i = 0; i < 32 && n + i < lim; i++)
+                off += sprintf(line + off, " %02x", q[n + i]);
+            for (k = 0; k < 32 && n + k < lim; k++) {
+                unsigned char c = q[n + k];
+                line[off++] = (c > 31 && c < 127) ? c : '.';
+            }
+            xfs_dbg("[dump] DATA+%03d:%s\n", n, line);
+        }
+    } else {
+        xfs_dbg("[dump] DATA: if_u1.if_data == NULL\n");
+    }
+}
+
+
+/* Ownership remap for the reported attrs: lets a single local user write on a
+   filesystem whose on-disk owners are root/other (kernel-side checks use these). */
+static uid_t xfs_report_uid(uid_t u) { const char *e = getenv("XFS_REPORT_UID"); return e ? (uid_t)atoi(e) : u; }
+static gid_t xfs_report_gid(gid_t g) { const char *e = getenv("XFS_REPORT_GID"); return e ? (gid_t)atoi(e) : g; }
+
 int xfs_stat(xfs_inode_t *inode, struct stat *stats) {  
     stats->st_dev = 0;
     stats->st_mode = inode->i_d.di_mode;
     stats->st_nlink = inode->i_d.di_nlink;
     stats->st_ino = inode->i_ino;
-    stats->st_uid = inode->i_d.di_uid;
-    stats->st_gid = inode->i_d.di_gid;
+    stats->st_uid = xfs_report_uid(inode->i_d.di_uid);
+    stats->st_gid = xfs_report_gid(inode->i_d.di_gid);
     stats->st_rdev = 0;
     stats->st_atimespec.tv_sec = inode->i_d.di_atime.t_sec;
     stats->st_atimespec.tv_nsec = inode->i_d.di_atime.t_nsec;
@@ -1617,8 +1743,9 @@ int xfs_create_file(xfs_mount_t *mp, xfs_inode_t *dp, const char *name,
     
     /* Setup credentials (use current process) */
     memset(&creds, 0, sizeof(creds));
-    creds.cr_uid = getuid();
-    creds.cr_gid = getgid();
+    creds.cr_uid = xfs_cred_uid();
+    creds.cr_gid = xfs_cred_gid();
+    xfs_dbg("[cred] getuid=%d getgid=%d -> creds.uid=%u gid=%u sizeof(creds)=%lu\n", (int)getuid(), (int)getgid(), (unsigned)creds.cr_uid, (unsigned)creds.cr_gid, (unsigned long)sizeof(creds));
     
     /* Setup extended attributes (none) */
     memset(&fsx, 0, sizeof(fsx));
@@ -1960,8 +2087,8 @@ int xfs_create_dir(xfs_mount_t *mp, xfs_inode_t *dp, const char *name,
     
     /* Setup credentials */
     memset(&creds, 0, sizeof(creds));
-    creds.cr_uid = getuid();
-    creds.cr_gid = getgid();
+    creds.cr_uid = xfs_cred_uid();
+    creds.cr_gid = xfs_cred_gid();
     
     /* Setup extended attributes (none) */
     memset(&fsx, 0, sizeof(fsx));
@@ -2840,8 +2967,8 @@ int xfs_create_symlink(xfs_mount_t *mp, xfs_inode_t *parent, const char *name,
     
     /* Setup credentials */
     memset(&creds, 0, sizeof(creds));
-    creds.cr_uid = getuid();
-    creds.cr_gid = getgid();
+    creds.cr_uid = xfs_cred_uid();
+    creds.cr_gid = xfs_cred_gid();
     
     /* Setup extended attributes (none) */
     memset(&fsx, 0, sizeof(fsx));
